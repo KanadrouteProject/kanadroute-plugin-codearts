@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import secrets
+import socket
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -30,6 +32,7 @@ from kanadroute_sdk import (
     FieldHint,
     HttpClientProfile,
     ImportedAccountBundle,
+    JournalCorruptError,
     ModelDescriptor,
     PluginManifest,
     PluginUISchema,
@@ -380,13 +383,46 @@ class CodeArtsPlugin(ProviderPlugin):
             if not mid or mid in seen:
                 continue
             seen.add(mid)
+            limit = rec.get("limit") if isinstance(rec.get("limit"), dict) else {}
+            ctx_win = (
+                rec.get("context_window")
+                or rec.get("contextWindow")
+                or limit.get("context")
+                or limit.get("input")
+                or rec.get("max_input_tokens")
+            )
+            max_out = rec.get("max_output_tokens") or rec.get("maxOutputTokens") or limit.get("output") or rec.get("max_tokens")
+            efforts = rec.get("reasoning_efforts") or rec.get("reasoningEfforts") or rec.get("efforts") or []
+            if isinstance(efforts, dict):
+                efforts = list(efforts.keys())
+            efforts = [str(x) for x in efforts] if isinstance(efforts, list) else []
+            ratio = rec.get("credit_ratio") or rec.get("creditRatio") or rec.get("ratio") or rec.get("price_factor")
+            try:
+                credit_mul = float(ratio) if ratio is not None else None
+            except (TypeError, ValueError):
+                credit_mul = None
+            desc = str(rec.get("description") or rec.get("desc") or rec.get("summary") or rec.get("intro") or "")
+            if not desc:
+                bits = []
+                if credit_mul is not None:
+                    bits.append(f"积分倍率 ×{credit_mul:g}")
+                if ctx_win:
+                    bits.append(f"上下文 {int(ctx_win)}")
+                desc = "，".join(bits)
             out.append(
                 ModelDescriptor(
                     id=mid,
-                    display_name=str(rec.get("name") or rec.get("display_name") or mid),
+                    display_name=str(rec.get("name") or rec.get("display_name") or rec.get("model_name") or mid),
                     region=region,
+                    context_window=int(ctx_win) if ctx_win else None,
+                    max_output_tokens=int(max_out) if max_out else None,
                     supports_tools=True,
-                    supports_reasoning="deepseek" in mid.lower() or "r1" in mid.lower(),
+                    supports_reasoning=bool(rec.get("reasoning") or efforts) or "deepseek" in mid.lower() or "r1" in mid.lower(),
+                    supports_vision=bool(rec.get("supports_images") or rec.get("supportsVision")),
+                    reasoning_efforts=efforts,
+                    credit_multiplier=credit_mul,
+                    price_factor=credit_mul or 1.0,
+                    description=desc,
                     raw=rec,
                 )
             )
@@ -440,7 +476,8 @@ class CodeArtsPlugin(ProviderPlugin):
             if val is not None:
                 payload[fk] = val
         if req.reasoning_effort and "reasoning_effort" not in payload:
-            payload["reasoning_effort"] = req.reasoning_effort
+            effort = str(req.reasoning_effort).lower()
+            payload["reasoning_effort"] = "high" if effort in ("max", "xhigh", "extra_high") else req.reasoning_effort
 
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         url = f"{cfg.snap_base_url.rstrip('/')}/api/v2/chat/completions"
@@ -703,7 +740,10 @@ class CodeArtsPlugin(ProviderPlugin):
         pkce = generate_pkce_pair()
         ticket_id = secrets.token_bytes(32).hex()
         dpop = generate_p256_jwk_pair()
-        port = 18923
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+        sock.close()
         query = urlencode(
             {
                 "locale": cfg.oauth_locale,
@@ -732,7 +772,7 @@ class CodeArtsPlugin(ProviderPlugin):
             status="pending",
             auth_url=auth_url,
             callback_url=f"http://127.0.0.1:{port}/oauth/callback",
-            message="在浏览器完成授权后，将跳转的 localhost 回调完整 URL 粘贴至下方框内提交",
+            message="官方 CLI 使用系统分配的本机回调端口。授权完成后请粘贴地址栏中的完整回调 URL。",
             created_at=now,
             expires_at=now + 300,
         )
@@ -767,20 +807,32 @@ class CodeArtsPlugin(ProviderPlugin):
         cfg = self.ctx.get_config()
         if secret:
             url = f"{cfg.snap_base_url.rstrip('/')}/snap-manager/v1/login/ticket"
-            resp = await self.ctx.http_client.get(url, params={"ticket_id": st["ticket_id"], "secret": secret})
-            if resp.status_code != 200:
-                raise ValueError(f"Ticket exchange failed: HTTP {resp.status_code}")
-            data = resp.json()
-            creds = data.get("credentials") or data
+            data: dict[str, Any] = {}
+            last_status = 0
+            for _attempt in range(10):
+                resp = await self.ctx.http_client.get(url, params={"ticket_id": st["ticket_id"], "secret": secret})
+                last_status = resp.status_code
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    data = parsed if isinstance(parsed, dict) else {}
+                    creds_try = data.get("credential") or data.get("credentials") or data
+                    if isinstance(creds_try, dict) and (creds_try.get("access") or creds_try.get("access_key_id")):
+                        break
+                await asyncio.sleep(1)
+            else:
+                raise ValueError(f"Ticket exchange failed: HTTP {last_status}")
+            creds = data.get("credential") or data.get("credentials") or data
+            if not isinstance(creds, dict):
+                raise ValueError("Ticket response is missing credential object")
             bundle = ImportedAccountBundle(
                 external_uid=str(data.get("account_id") or uuid.uuid4().hex[:12]),
                 region="cn",
                 alias=st["alias"] or "CodeArts Ticket",
                 kind="oauth",
                 secrets={
-                    "access_key_id": creds.get("access_key_id", ""),
-                    "secret_access_key": creds.get("secret_access_key", ""),
-                    "security_token": creds.get("security_token", ""),
+                    "access_key_id": str(creds.get("access_key_id") or creds.get("access") or ""),
+                    "secret_access_key": str(creds.get("secret_access_key") or creds.get("secret") or ""),
+                    "security_token": str(creds.get("security_token") or creds.get("securitytoken") or ""),
                     "source": "oauth-ticket",
                 },
             )
@@ -799,7 +851,14 @@ class CodeArtsPlugin(ProviderPlugin):
             if resp.status_code != 200:
                 raise ValueError(f"STS token exchange failed: HTTP {resp.status_code}")
             data = resp.json()
-            creds = data.get("credentials") or {}
+            creds = data.get("credentials") or data.get("credential") or {}
+            if isinstance(creds, dict):
+                creds = {
+                    "access_key_id": creds.get("access_key_id") or creds.get("access") or "",
+                    "secret_access_key": creds.get("secret_access_key") or creds.get("secret") or "",
+                    "security_token": creds.get("security_token") or creds.get("securitytoken") or "",
+                    "expiration": creds.get("expiration") or creds.get("expires_at"),
+                }
             exp = time.time() + 3600
             if creds.get("expiration"):
                 try:
@@ -956,18 +1015,73 @@ class CodeArtsPlugin(ProviderPlugin):
             return ActionResult(ok=False, message=f"活动查询失败: HTTP {dr.status_code}")
         raw_camps = dr.json()
         camps = raw_camps if isinstance(raw_camps, list) else (raw_camps.get("data") or raw_camps.get("campaigns") or [])
-        targets = [c for c in camps if isinstance(c, dict) and str(c.get("type") or c.get("campaignType") or "").upper() in ("DAILY_CLAIM", "USER_LOGIN")]
-        if not targets:
+        # Desktop findDailyClaimActivity: type daily_claim/DAILY_CLAIM, claimable, not claimed.
+        camp = None
+        for item in camps if isinstance(camps, list) else []:
+            if not isinstance(item, dict):
+                continue
+            typ = str(item.get("type") or item.get("campaignType") or "")
+            status = str(item.get("status") or "").upper()
+            if typ not in ("daily_claim", "DAILY_CLAIM"):
+                continue
+            if item.get("claimable") is False or item.get("claimed") or status in _CLAIMED_STATUSES:
+                continue
+            camp = item
+            break
+        try:
+            from zoneinfo import ZoneInfo
+            biz_date = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+        except Exception:
+            biz_date = datetime.now().strftime("%Y-%m-%d")
+        try:
+            existing = await self.ctx.wal_journal.get(account.id, biz_date)
+        except JournalCorruptError as exc:
+            return ActionResult(ok=False, status="corrupt", message=f"WAL 日志损坏，拒绝重复签到: {exc}")
+        if existing:
+            st_name = str(existing.get("state") or "")
+            return ActionResult(
+                ok=st_name in ("success", "already"),
+                status=st_name,
+                message=f"今日签到已执行过（{st_name}），不再重试",
+                data=existing,
+                state_patch={"last_checkin": st_name, "last_checkin_at": now_iso},
+            )
+        if camp is None:
+            login_camps = []
+            for item in camps if isinstance(camps, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                typ = str(item.get("type") or item.get("campaignType") or "")
+                title = str(item.get("title") or item.get("name") or item.get("campaignName") or "")
+                status = str(item.get("status") or "").upper()
+                if typ not in ("USER_LOGIN", "user_login"):
+                    continue
+                if "每日签到" not in title and "daily" not in title.lower():
+                    continue
+                if item.get("claimed") or status in _CLAIMED_STATUSES:
+                    continue
+                login_camps.append(item)
+            if len(login_camps) == 1:
+                camp = login_camps[0]
+        if camp is None:
+            await self.ctx.wal_journal.put(account.id, biz_date, "already", {"reason": "no_daily_claim"})
             return ActionResult(ok=True, status="already", message="暂无可领取签到活动", state_patch={"last_checkin": "already", "last_checkin_at": now_iso})
 
-        claimed_count = 0
-        for camp in targets:
-            cid = camp.get("id") or camp.get("campaignId")
-            status = str(camp.get("status") or "").upper()
-            if camp.get("claimed") or status in _CLAIMED_STATUSES:
-                continue
-            claim_url = f"{base}/v1/ops/claim"
-            cbody = json.dumps({"campaignId": cid, "idempotentKey": f"claim_{uuid.uuid4().hex}", "channel": "DESKTOP"}).encode("utf-8")
+        cid = camp.get("id") or camp.get("campaignId")
+        benefit_id = None
+        actions = camp.get("claimActions") if isinstance(camp.get("claimActions"), list) else []
+        for act in actions:
+            if isinstance(act, dict) and str(act.get("status") or "").upper() == "ELIGIBLE" and act.get("benefitId") is not None:
+                benefit_id = act.get("benefitId")
+                break
+        claim_body: dict[str, Any] = {"campaignId": cid, "idempotentKey": f"claim_{uuid.uuid4().hex}", "channel": "DESKTOP"}
+        if benefit_id is not None:
+            claim_body["benefitId"] = benefit_id
+        attempt_id = uuid.uuid4().hex
+        await self.ctx.wal_journal.put(account.id, biz_date, "claim_attempting", {"campaignId": cid}, attempt_id=attempt_id)
+        claim_url = f"{base}/v1/ops/claim"
+        cbody = json.dumps(claim_body).encode("utf-8")
+        try:
             cr = await self.ctx.http_client.post(
                 claim_url,
                 content=cbody,
@@ -977,33 +1091,36 @@ class CodeArtsPlugin(ProviderPlugin):
                     security_token=st, project_id=proj, sign_language=True,
                 ),
             )
-            cdata = cr.json() if cr.text else {}
-            code = str(cdata.get("code") or cdata.get("error_code") or "")
-            if code in ("40001", "E40001"):
-                continue
-            if cr.status_code >= 400:
-                return ActionResult(ok=False, message=f"签到领取失败: HTTP {cr.status_code}", state_patch={"last_checkin": "failed", "last_checkin_at": now_iso})
-            # MANDATORY two-phase confirm when id/userBenefitId returned!
-            root = cdata.get("data") or cdata.get("result") or cdata
-            rec_id = (root.get("userBenefitId") or root.get("id")) if isinstance(root, dict) else None
-            if rec_id:
-                conf_url = f"{base}/v1/ops/confirm"
-                conf_body = json.dumps({"userBenefitId": rec_id}).encode("utf-8")
-                conf_r = await self.ctx.http_client.post(
-                    conf_url,
-                    content=conf_body,
-                    headers=sign_request(
-                        method="POST", url=conf_url, ak=ak, sk=sk, body=conf_body,
-                        headers={"Agent-Type": "PromptCenter", "Content-Type": "application/json", "X-Language": lang},
-                        security_token=st, project_id=proj, sign_language=True,
-                    ),
-                )
-                if conf_r.status_code >= 400:
-                    return ActionResult(ok=False, message=f"二阶段确认失败: HTTP {conf_r.status_code}", state_patch={"last_checkin": "confirm_failed", "last_checkin_at": now_iso})
-            claimed_count += 1
-
-        msg = f"签到确认完成 ({claimed_count} 项)" if claimed_count else "今日已签到"
-        return ActionResult(ok=True, message=msg, state_patch={"last_checkin": "success" if claimed_count else "already", "last_checkin_at": now_iso})
+        except Exception as exc:
+            await self.ctx.wal_journal.put(account.id, biz_date, "ambiguous", {"error": str(exc)}, attempt_id=attempt_id)
+            return ActionResult(ok=False, status="ambiguous", message=f"签到结果不确定（已锁定防重发）: {exc}", state_patch={"last_checkin": "ambiguous", "last_checkin_at": now_iso})
+        cdata = cr.json() if cr.text else {}
+        code = str(cdata.get("code") or cdata.get("error_code") or "")
+        if code in ("40001", "E40001"):
+            await self.ctx.wal_journal.put(account.id, biz_date, "already", cdata, attempt_id=attempt_id)
+            return ActionResult(ok=True, status="already", message="今日已签到", state_patch={"last_checkin": "already", "last_checkin_at": now_iso})
+        if cr.status_code >= 400:
+            await self.ctx.wal_journal.put(account.id, biz_date, "failed", {"http": cr.status_code, "data": cdata}, attempt_id=attempt_id)
+            return ActionResult(ok=False, message=f"签到领取失败: HTTP {cr.status_code}", state_patch={"last_checkin": "failed", "last_checkin_at": now_iso})
+        root = cdata.get("data") or cdata.get("result") or cdata
+        rec_id = (root.get("userBenefitId") or root.get("id")) if isinstance(root, dict) else None
+        if rec_id:
+            conf_url = f"{base}/v1/ops/confirm"
+            conf_body = json.dumps({"userBenefitId": rec_id}).encode("utf-8")
+            conf_r = await self.ctx.http_client.post(
+                conf_url,
+                content=conf_body,
+                headers=sign_request(
+                    method="POST", url=conf_url, ak=ak, sk=sk, body=conf_body,
+                    headers={"Agent-Type": "PromptCenter", "Content-Type": "application/json", "X-Language": lang},
+                    security_token=st, project_id=proj, sign_language=True,
+                ),
+            )
+            if conf_r.status_code >= 400:
+                await self.ctx.wal_journal.put(account.id, biz_date, "confirm_failed", {"http": conf_r.status_code}, attempt_id=attempt_id)
+                return ActionResult(ok=False, message=f"二阶段确认失败: HTTP {conf_r.status_code}", state_patch={"last_checkin": "confirm_failed", "last_checkin_at": now_iso})
+        await self.ctx.wal_journal.put(account.id, biz_date, "success", {"campaignId": cid}, attempt_id=attempt_id)
+        return ActionResult(ok=True, message="签到确认完成", state_patch={"last_checkin": "success", "last_checkin_at": now_iso})
 
     async def _claim_benefit(self, account: AccountContext) -> ActionResult:
         assert self.ctx is not None
