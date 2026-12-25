@@ -1,0 +1,15 @@
+[plugin]
+id = "codearts"
+name = "CodeArts (码道)"
+version = "1.0.0"
+sdk_version = ">=1.0,<2.0"
+author = "Kanadroute"
+description = "华为云码道（CodeArts Agent）国内版插件，支持 SDK-HMAC-SHA256 请求签名、AK/SK 永久凭证与 PKCE(SHA-256)+DPoP(ES256) OAuth（支持无头环境手动粘贴回调 URL）、双向自定义工具桥接、会话并发上限退避及二阶段自动签到。"
+entry_point = "codearts_plugin.plugin:CodeArtsPlugin"
+python_package_dir = "src"
+capabilities = ["chat", "streaming", "tools", "reasoning", "custom_tools", "oauth", "import_export", "quota", "checkin", "scheduled_jobs"]
+dependencies = []
+regions = ["cn"]
+failover_default = true
+pool_strategy_default = "round_robin"
+icon = "icon.svg"
