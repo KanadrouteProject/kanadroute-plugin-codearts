@@ -35,3 +35,7 @@ uv run kanadroute plugin pack . -o dist/codearts-1.0.0.zip
 4. 遇到上游会话并发上限时，插件会按 `SESSION_LIMIT` 退避，避免误伤健康账号。
 
 主项目与开发文档见 [KanadrouteProject/Kanadroute](https://github.com/KanadrouteProject/Kanadroute)。
+
+## 开源协议
+
+本插件采用 **MIT License** 开源，详见 [LICENSE](LICENSE)。
