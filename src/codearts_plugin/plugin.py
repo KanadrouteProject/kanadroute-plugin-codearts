@@ -527,6 +527,8 @@ class CodeArtsPlugin(ProviderPlugin):
                 http_status=429,
                 upstream_code="session_limit",
                 model_id=model_id,
+                retry_action="backoff_same_account",
+                skip_cooldown=True,
             )
         m = _INFERHUB_ERR_RE.search(text)
         mapped_status = int(m.group(1)) if m else http_status
